@@ -3269,9 +3269,14 @@ UI.GuiRoot = GuiRoot
 local function BindTap(btn, fn)
     local downInput, startPos, moved = nil, nil, false
     local lastFire, lastDragAt = 0, 0
+    local scrollParent = btn:FindFirstAncestorOfClass("ScrollingFrame")
+    local startCanvasY = 0
     local function fire()
         local now = os.clock()
-        if (now - lastFire) < 0.08 or (now - lastDragAt) < 0.16 then return end
+        if (now - lastFire) < 0.12 or (now - lastDragAt) < 0.25 then return end
+        if scrollParent and math.abs(scrollParent.CanvasPosition.Y - startCanvasY) > 2 then
+            return
+        end
         lastFire = now
         fn()
     end
@@ -3280,13 +3285,16 @@ local function BindTap(btn, fn)
             downInput = input
             startPos = input.Position
             moved = false
+            if scrollParent then
+                startCanvasY = scrollParent.CanvasPosition.Y
+            end
         end
     end))
     AddConn(UserInputService.InputChanged:Connect(function(input)
         if not downInput or not startPos then return end
         local sameTouch = (downInput.UserInputType == Enum.UserInputType.Touch and input == downInput)
         local mouseMove = (downInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
-        if (sameTouch or mouseMove) and (input.Position - startPos).Magnitude > 14 then
+        if (sameTouch or mouseMove) and (input.Position - startPos).Magnitude > 8 then
             moved = true
             lastDragAt = os.clock()
         end
@@ -3326,12 +3334,12 @@ local function GetSafeBounds()
     return vp, minX, minY, maxX, maxY
 end
 
-local function ClampToSafeBounds(uiObj)
-    local _, minX, minY, maxX, maxY = GetSafeBounds()
-    local w = math.max(1, uiObj.AbsoluteSize.X)
-    local h = math.max(1, uiObj.AbsoluteSize.Y)
-    if w <= 1 then w = uiObj.Size.X.Offset end
-    if h <= 1 then h = uiObj.Size.Y.Offset end
+local function ClampToSafeBounds(uiObj, isPanel)
+    local vp, minX, minY, maxX, maxY = GetSafeBounds()
+    local w = uiObj.Size.X.Offset
+    local h = uiObj.Size.Y.Offset
+    if w <= 1 then w = math.max(1, uiObj.AbsoluteSize.X) end
+    if h <= 1 then h = math.max(1, uiObj.AbsoluteSize.Y) end
 
     local curX = uiObj.Position.X.Offset
     local curY = uiObj.Position.Y.Offset
@@ -3340,22 +3348,31 @@ local function ClampToSafeBounds(uiObj)
         curY = uiObj.AbsolutePosition.Y
     end
 
-    local clampedX = math.clamp(curX, minX, math.max(minX, maxX - w))
-    local clampedY = math.clamp(curY, minY, math.max(minY, maxY - h))
+    local clampedX, clampedY
+    if isPanel then
+        -- Allow dragging the panel freely up to top edge (Y=4) and keep header reachable on-screen
+        clampedX = math.clamp(curX, 4, math.max(4, vp.X - w - 4))
+        clampedY = math.clamp(curY, 4, math.max(4, vp.Y - 40))
+    else
+        clampedX = math.clamp(curX, minX, math.max(minX, maxX - w))
+        clampedY = math.clamp(curY, minY, math.max(minY, maxY - h))
+    end
     uiObj.Position = UDim2.fromOffset(math.floor(clampedX + 0.5), math.floor(clampedY + 0.5))
 end
-UI.ClampToSafeBounds = ClampToSafeBounds
+UI.ClampToSafeBounds = function(uiObj)
+    ClampToSafeBounds(uiObj, uiObj == UI.Panel)
+end
 
--- Draggable helper (multi-touch safe, safe-area clamped, optional drag lock)
-local function MakeDraggable(handle, target, onTap, canDragFn)
+-- Draggable helper (multi-touch safe, zero-jump threshold, offset-based to avoid jitter)
+local function MakeDraggable(handle, target, onTap, canDragFn, isPanel)
     local activeInput, moved, dragStart, startX, startY = nil, false, nil, 0, 0
     AddConn(handle.InputBegan:Connect(function(input)
         if not activeInput and IsPointerDownInput(input) then
             activeInput = input
             moved = false
             dragStart = input.Position
-            startX = target.AbsolutePosition.X
-            startY = target.AbsolutePosition.Y
+            startX = target.Position.X.Offset
+            startY = target.Position.Y.Offset
         end
     end))
     AddConn(UserInputService.InputChanged:Connect(function(input)
@@ -3363,17 +3380,21 @@ local function MakeDraggable(handle, target, onTap, canDragFn)
         local sameTouch = (activeInput.UserInputType == Enum.UserInputType.Touch and input == activeInput)
         local mouseMove = (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
         if sameTouch or mouseMove then
-            local delta = input.Position - dragStart
             if canDragFn and not canDragFn() then
                 return
             end
-            if delta.Magnitude > (IsMobile and 10 or 6) then
-                moved = true
+            local delta = input.Position - dragStart
+            if not moved then
+                if delta.Magnitude > (IsMobile and 8 or 5) then
+                    moved = true
+                    dragStart = input.Position
+                    startX = target.Position.X.Offset
+                    startY = target.Position.Y.Offset
+                end
+                return
             end
-            if moved then
-                target.Position = UDim2.fromOffset(startX + delta.X, startY + delta.Y)
-                ClampToSafeBounds(target)
-            end
+            target.Position = UDim2.fromOffset(startX + delta.X, startY + delta.Y)
+            ClampToSafeBounds(target, isPanel)
         end
     end))
     local function finishDrag(input)
@@ -3457,8 +3478,8 @@ do
         if not activeInput and IsPointerDownInput(input) then
             activeInput = input
             dragStart = input.Position
-            startX = AimFloatBtn.AbsolutePosition.X
-            startY = AimFloatBtn.AbsolutePosition.Y
+            startX = AimFloatBtn.Position.X.Offset
+            startY = AimFloatBtn.Position.Y.Offset
             moved = false
             if Config.Aimbot.ButtonMode == "Hold" then
                 AimButtonHeld = true
@@ -3472,11 +3493,17 @@ do
         if sameTouch or mouseMove then
             if Config.UI.LockHUD then return end
             local delta = input.Position - dragStart
-            if delta.Magnitude > 14 then
-                moved = true
-                AimFloatBtn.Position = UDim2.fromOffset(startX + delta.X, startY + delta.Y)
-                ClampToSafeBounds(AimFloatBtn)
+            if not moved then
+                if delta.Magnitude > 10 then
+                    moved = true
+                    dragStart = input.Position
+                    startX = AimFloatBtn.Position.X.Offset
+                    startY = AimFloatBtn.Position.Y.Offset
+                end
+                return
             end
+            AimFloatBtn.Position = UDim2.fromOffset(startX + delta.X, startY + delta.Y)
+            ClampToSafeBounds(AimFloatBtn, false)
         end
     end))
     local function finishAim(input)
@@ -3515,7 +3542,7 @@ local function LayoutUI(resetPositions)
 
     local compactPhone = IsMobile or vp.Y < 520 or vp.X < 620
     local panelW = compactPhone and math.clamp(math.floor(availW * (vp.X < 520 and 0.94 or 0.56)), 260, 340) or math.min(340, availW)
-    local panelH = compactPhone and math.clamp(availH - 8, 220, 410) or math.min(450, availH - 12)
+    local panelH = compactPhone and math.clamp(math.floor(vp.Y * 0.72), 210, 340) or math.min(450, availH - 12)
     Panel.Size = UDim2.fromOffset(panelW, panelH)
 
     local counterW = math.clamp(math.floor(availW * 0.42), 185, 240)
@@ -3530,14 +3557,14 @@ local function LayoutUI(resetPositions)
             math.clamp(math.floor(vp.Y * 0.40), minY + 34, math.max(minY + 34, maxY - aimSz - (compactPhone and 100 or 20)))
         )
         local px = compactPhone and math.floor((vp.X - panelW) * 0.5) or (minX + 8)
-        local py = math.floor(minY + (availH - panelH) * 0.5)
+        local py = math.floor((vp.Y - panelH) * 0.5)
         Panel.Position = UDim2.fromOffset(px, py)
     end
 
-    ClampToSafeBounds(TogglePill)
-    ClampToSafeBounds(CounterPill)
-    ClampToSafeBounds(AimFloatBtn)
-    ClampToSafeBounds(Panel)
+    ClampToSafeBounds(TogglePill, false)
+    ClampToSafeBounds(CounterPill, false)
+    ClampToSafeBounds(AimFloatBtn, false)
+    ClampToSafeBounds(Panel, true)
 end
 UI.LayoutUI = LayoutUI
 
@@ -3556,9 +3583,9 @@ MakeDraggable(TogglePill, TogglePill, function()
     Config.UI.Open = not Config.UI.Open
     Panel.Visible = Config.UI.Open
     if Config.UI.Open then
-        ClampToSafeBounds(Panel)
+        ClampToSafeBounds(Panel, true)
     end
-end, function() return not Config.UI.LockHUD end)
+end, function() return not Config.UI.LockHUD end, false)
 
 -- Header
 local Header = Instance.new("Frame")
@@ -3627,7 +3654,7 @@ UnloadBtn.Parent = Header
 Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
 UI.UnloadBtn = UnloadBtn
 
-MakeDraggable(Header, Panel, nil, function() return true end)
+MakeDraggable(Header, Panel, nil, function() return true end, true)
 
 -- Divider
 local Divider = Instance.new("Frame")
@@ -4363,17 +4390,16 @@ end
 end)()
 
 local function AddColorRow(parent, label, getColor, setColor, afterChange)
-    local row = Instance.new("TextButton")
+    local row = Instance.new("Frame")
     row.Size = UDim2.new(1, -4, 0, ROW_H)
     row.BackgroundColor3 = Theme.Surface
     row.BorderSizePixel = 0
-    row.Text = ""
-    row.AutoButtonColor = false
+    row.Active = false
     row.Parent = parent
     Instance.new("UICorner", row).CornerRadius = UDim.new(0, 7)
 
     local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, -70, 1, 0)
+    lbl.Size = UDim2.new(1, -76, 1, 0)
     lbl.Position = UDim2.fromOffset(12, 0)
     lbl.BackgroundTransparency = 1
     lbl.Font = Enum.Font.GothamMedium
@@ -4384,11 +4410,13 @@ local function AddColorRow(parent, label, getColor, setColor, afterChange)
     lbl.Text = label
     lbl.Parent = row
 
-    local swatch = Instance.new("Frame")
-    swatch.Size = UDim2.fromOffset(44, 20)
-    swatch.Position = UDim2.new(1, -54, 0.5, -10)
+    local swatch = Instance.new("TextButton")
+    swatch.Size = IsMobile and UDim2.fromOffset(54, 24) or UDim2.fromOffset(46, 22)
+    swatch.Position = IsMobile and UDim2.new(1, -64, 0.5, -12) or UDim2.new(1, -56, 0.5, -11)
     swatch.BackgroundColor3 = getColor()
     swatch.BorderSizePixel = 0
+    swatch.Text = ""
+    swatch.AutoButtonColor = false
     swatch.Parent = row
     Instance.new("UICorner", swatch).CornerRadius = UDim.new(0, 5)
     local swStroke = Instance.new("UIStroke", swatch)
@@ -4406,7 +4434,7 @@ local function AddColorRow(parent, label, getColor, setColor, afterChange)
         swStroke.Color = Theme.Border
     end)
 
-    BindTap(row, function()
+    BindTap(swatch, function()
         OpenColorPicker(label, getColor, function(c)
             setColor(c)
             swatch.BackgroundColor3 = c
