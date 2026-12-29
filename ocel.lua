@@ -3,6 +3,10 @@
 -- 2-pass R15/R6 Skeletons, Names/Distance/Weapon/HP, Bots & Sleepers, Ballistic Aimbot,
 -- Bullet Tracers, and Full Color Customization.
 
+if not game:IsLoaded() then
+    pcall(function() game.Loaded:Wait() end)
+end
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -13,6 +17,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local GuiService = game:GetService("GuiService")
 
 local LocalPlayer = Players.LocalPlayer
+while not LocalPlayer do
+    task.wait()
+    LocalPlayer = Players.LocalPlayer
+end
 local Camera = Workspace.CurrentCamera
 local IsMobile = UserInputService.TouchEnabled and (not UserInputService.KeyboardEnabled or not UserInputService.MouseEnabled)
 
@@ -464,7 +472,19 @@ end
 -- DRAWING POOL (ESP)
 -- ============================================================================
 local function NewDraw(kind, props)
-    local obj = Drawing.new(kind)
+    if type(Drawing) ~= "table" and type(Drawing) ~= "userdata" then
+        return setmetatable({ Visible = false, TextBounds = Vector2.zero, Remove = function() end }, {
+            __index = function() return nil end,
+            __newindex = function() end,
+        })
+    end
+    local ok, obj = pcall(Drawing.new, kind)
+    if not ok or not obj then
+        return setmetatable({ Visible = false, TextBounds = Vector2.zero, Remove = function() end }, {
+            __index = function() return nil end,
+            __newindex = function() end,
+        })
+    end
     for k, v in pairs(props) do
         pcall(function()
             obj[k] = v
@@ -952,361 +972,365 @@ local SilentSnapline = NewDraw("Line", {
 -- ============================================================================
 -- BULLET TRACERS (3D BEAM + 2D DRAWING LINE + IMPACT MARKER)
 -- ============================================================================
-local TracerFolder = Workspace:FindFirstChild("OcelTracers") or Instance.new("Folder")
-TracerFolder.Name = "OcelTracers"
-TracerFolder.Parent = Workspace
+local Tracers = (function()
+    local Tracers = {}
+    local folder = Workspace:FindFirstChild("OcelTracers") or Instance.new("Folder")
+    folder.Name = "OcelTracers"
+    folder.Parent = Workspace
+    Tracers.Folder = folder
 
-local Active3DTracers = {} -- { part, beam, impact, born, life, width }
-local Active2DTracers = {} -- { p0, p1, color, born, life, line, outline, impact }
-local TracerRayParams = RaycastParams.new()
-TracerRayParams.FilterType = Enum.RaycastFilterType.Exclude
-TracerRayParams.IgnoreWater = true
+    local active3D = {}
+    local active2D = {}
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.IgnoreWater = true
 
-local function IsTracerHitTarget(inst)
-    if not inst then return false end
-    local model = inst:FindFirstAncestorOfClass("Model")
-    while model do
-        local plr = Players:GetPlayerFromCharacter(model)
-        if plr and plr ~= LocalPlayer then
-            return true
+    local function isHitTarget(inst)
+        if not inst then return false end
+        local model = inst:FindFirstAncestorOfClass("Model")
+        while model do
+            local plr = Players:GetPlayerFromCharacter(model)
+            if plr and plr ~= LocalPlayer then
+                return true
+            end
+            if EntityPool[model] then
+                return true
+            end
+            model = model:FindFirstAncestorOfClass("Model")
         end
-        if EntityPool[model] then
-            return true
-        end
-        model = model:FindFirstAncestorOfClass("Model")
+        return false
     end
-    return false
-end
 
-local function ResolveTracerStart(origin, dir, isOwn)
-    if isOwn then
-        local char = LocalPlayer.Character
-        local tool = char and char:FindFirstChildOfClass("Tool")
-        if tool then
-            local muzzle = tool:FindFirstChild("Muzzle", true)
-                or tool:FindFirstChild("MuzzleR", true)
-                or tool:FindFirstChild("MuzzleL", true)
-                or tool:FindFirstChild("Tip", true)
-            if muzzle and muzzle:IsA("BasePart") and (muzzle.Position - origin).Magnitude < 16 then
-                return muzzle.Position
+    local function resolveStart(origin, dir, isOwn)
+        if isOwn then
+            local char = LocalPlayer.Character
+            local tool = char and char:FindFirstChildOfClass("Tool")
+            if tool then
+                local muzzle = tool:FindFirstChild("Muzzle", true)
+                    or tool:FindFirstChild("MuzzleR", true)
+                    or tool:FindFirstChild("MuzzleL", true)
+                    or tool:FindFirstChild("Tip", true)
+                if muzzle and muzzle:IsA("BasePart") and (muzzle.Position - origin).Magnitude < 16 then
+                    return muzzle.Position
+                end
+            end
+            if Camera then
+                return origin + dir * 1.15 + Camera.CFrame.RightVector * 0.14 - Camera.CFrame.UpVector * 0.10
             end
         end
-        if Camera then
-            return origin + dir * 1.15 + Camera.CFrame.RightVector * 0.14 - Camera.CFrame.UpVector * 0.10
-        end
+        return origin + dir * 0.5
     end
-    return origin + dir * 0.5
-end
 
-local function SpawnBulletTracer(origin, dir, isOwn, isBow, explicitEnd)
-    if not Config.Tracers.Enabled or not Camera then return end
-    if isOwn and not Config.Tracers.OwnTracers then return end
-    if not isOwn and not Config.Tracers.EnemyTracers then return end
-    if isBow and not Config.Tracers.BowTracers then return end
-    if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" or dir.Magnitude < 0.01 then return end
-
-    local unitDir = dir.Unit
-    local maxDist = Config.Tracers.MaxDistance
-    local endPos = explicitEnd
-    local didHitSurface = explicitEnd ~= nil
-    local didHitEntity = false
-
-    if not endPos then
-        local ignore = { Camera, TracerFolder }
-        if isOwn and LocalPlayer.Character then
-            table.insert(ignore, LocalPlayer.Character)
+    local function clipAndProject(p0, p1)
+        local camCF = Camera.CFrame
+        local local0 = camCF:PointToObjectSpace(p0)
+        local local1 = camCF:PointToObjectSpace(p1)
+        local nearZ = -0.15
+        if local0.Z > nearZ and local1.Z > nearZ then
+            return nil
         end
-        for _, fName in ipairs({ "DroppedItems", "StuckArrows", "FirearmsTracers", "BowEffects", "ShotgunEffects", "PipePistolEffects" }) do
-            local f = Workspace:FindFirstChild(fName)
-            if f then table.insert(ignore, f) end
+        if local0.Z > nearZ then
+            local t = (nearZ - local0.Z) / (local1.Z - local0.Z)
+            local0 = local0:Lerp(local1, t)
+        elseif local1.Z > nearZ then
+            local t = (nearZ - local1.Z) / (local0.Z - local1.Z)
+            local1 = local1:Lerp(local0, t)
         end
-        TracerRayParams.FilterDescendantsInstances = ignore
+        local w0 = camCF:PointToWorldSpace(local0)
+        local w1 = camCF:PointToWorldSpace(local1)
+        local s0, z0 = ProjectPoint(w0)
+        local s1, z1 = ProjectPoint(w1)
+        if z0 <= 0.05 or z1 <= 0.05 then return nil end
+        return s0, s1
+    end
 
-        local res = nil
-        for _ = 1, 5 do
-            res = Workspace:Raycast(origin, unitDir * maxDist, TracerRayParams)
-            if not res then break end
-            local inst = res.Instance
-            if not inst.CanQuery or (not inst.CanCollide and inst.Transparency >= 0.45) then
-                table.insert(ignore, inst)
-                TracerRayParams.FilterDescendantsInstances = ignore
-                res = nil
+    function Tracers.Spawn(origin, dir, isOwn, isBow, explicitEnd)
+        if not Config.Tracers.Enabled or not Camera then return end
+        if isOwn and not Config.Tracers.OwnTracers then return end
+        if not isOwn and not Config.Tracers.EnemyTracers then return end
+        if isBow and not Config.Tracers.BowTracers then return end
+        if typeof(origin) ~= "Vector3" or typeof(dir) ~= "Vector3" or dir.Magnitude < 0.01 then return end
+
+        local unitDir = dir.Unit
+        local maxDist = Config.Tracers.MaxDistance
+        local endPos = explicitEnd
+        local didHitSurface = explicitEnd ~= nil
+        local didHitEntity = false
+
+        if not endPos then
+            local ignore = { Camera, folder }
+            if isOwn and LocalPlayer.Character then
+                table.insert(ignore, LocalPlayer.Character)
+            end
+            for _, fName in ipairs({ "DroppedItems", "StuckArrows", "FirearmsTracers", "BowEffects", "ShotgunEffects", "PipePistolEffects" }) do
+                local f = Workspace:FindFirstChild(fName)
+                if f then table.insert(ignore, f) end
+            end
+            rayParams.FilterDescendantsInstances = ignore
+
+            local res = nil
+            for _ = 1, 5 do
+                res = Workspace:Raycast(origin, unitDir * maxDist, rayParams)
+                if not res then break end
+                local inst = res.Instance
+                if not inst.CanQuery or (not inst.CanCollide and inst.Transparency >= 0.45) then
+                    table.insert(ignore, inst)
+                    rayParams.FilterDescendantsInstances = ignore
+                    res = nil
+                else
+                    break
+                end
+            end
+
+            if res then
+                endPos = res.Position
+                didHitSurface = true
+                didHitEntity = isHitTarget(res.Instance)
             else
-                break
+                endPos = origin + unitDir * maxDist
             end
         end
 
-        if res then
-            endPos = res.Position
-            didHitSurface = true
-            didHitEntity = IsTracerHitTarget(res.Instance)
+        local startPos = resolveStart(origin, unitDir, isOwn)
+        if (endPos - startPos).Magnitude < 0.5 then
+            startPos = origin
+        end
+
+        local color = isOwn and (didHitEntity and Config.Tracers.HighlightHits and Config.Tracers.HitColor or Config.Tracers.OwnColor) or Config.Tracers.EnemyColor
+        local life = math.max(0.15, Config.Tracers.Lifetime)
+        local now = os.clock()
+
+        local impactPart = nil
+        if Config.Tracers.ShowImpact and didHitSurface then
+            impactPart = Instance.new("Part")
+            impactPart.Name = "TracerImpact"
+            impactPart.Shape = Enum.PartType.Ball
+            impactPart.Material = Enum.Material.Neon
+            impactPart.Color = color
+            impactPart.Size = Vector3.new(0.38, 0.38, 0.38)
+            impactPart.Transparency = 0.15
+            impactPart.Anchored = true
+            impactPart.CanCollide = false
+            impactPart.CanQuery = false
+            impactPart.CanTouch = false
+            impactPart.CastShadow = false
+            impactPart.Position = endPos
+            impactPart.Parent = folder
+        end
+
+        if Config.Tracers.Style == "2D Line" then
+            local outline = NewDraw("Line", {
+                Visible = false,
+                Thickness = math.max(2.5, Config.Tracers.Width * 18 + 2),
+                Color = Config.ESP.Colors.Outline,
+                Transparency = 0.85,
+            })
+            local line = NewDraw("Line", {
+                Visible = false,
+                Thickness = math.max(1.2, Config.Tracers.Width * 18),
+                Color = color,
+                Transparency = 1,
+            })
+            table.insert(active2D, {
+                p0 = startPos,
+                p1 = endPos,
+                color = color,
+                born = now,
+                life = life,
+                line = line,
+                outline = outline,
+                impact = impactPart,
+            })
         else
-            endPos = origin + unitDir * maxDist
+            local host = Instance.new("Part")
+            host.Name = "TracerBeamHost"
+            host.Anchored = true
+            host.CanCollide = false
+            host.CanQuery = false
+            host.CanTouch = false
+            host.CastShadow = false
+            host.Transparency = 1
+            host.Size = Vector3.new(0.05, 0.05, 0.05)
+            host.CFrame = CFrame.new(startPos)
+            host.Parent = folder
+
+            local att0 = Instance.new("Attachment")
+            att0.WorldPosition = startPos
+            att0.Parent = host
+
+            local att1 = Instance.new("Attachment")
+            att1.WorldPosition = endPos
+            att1.Parent = host
+
+            local w = math.clamp(Config.Tracers.Width, 0.04, 0.8)
+            local beam = Instance.new("Beam")
+            beam.Attachment0 = att0
+            beam.Attachment1 = att1
+            beam.FaceCamera = true
+            beam.LightEmission = 1
+            beam.LightInfluence = 0
+            beam.Color = ColorSequence.new(color)
+            beam.Transparency = NumberSequence.new({
+                NumberSequenceKeypoint.new(0, 0.05),
+                NumberSequenceKeypoint.new(1, 0.35),
+            })
+            beam.Width0 = w
+            beam.Width1 = w * 0.65
+            beam.Segments = 1
+            beam.TextureSpeed = 0
+            beam.Parent = host
+
+            table.insert(active3D, {
+                host = host,
+                beam = beam,
+                impact = impactPart,
+                born = now,
+                life = life,
+                width = w,
+            })
         end
     end
 
-    local startPos = ResolveTracerStart(origin, unitDir, isOwn)
-    if (endPos - startPos).Magnitude < 0.5 then
-        startPos = origin
+    function Tracers.Step()
+        local now = os.clock()
+
+        for i = #active3D, 1, -1 do
+            local tr = active3D[i]
+            local alpha = (now - tr.born) / tr.life
+            if alpha >= 1 or not tr.host or not tr.host.Parent then
+                pcall(function() if tr.host then tr.host:Destroy() end end)
+                pcall(function() if tr.impact then tr.impact:Destroy() end end)
+                table.remove(active3D, i)
+            else
+                local fade = math.clamp(alpha, 0, 1)
+                local t0 = math.clamp(0.05 + fade * 0.95, 0, 1)
+                local t1 = math.clamp(0.35 + fade * 0.65, 0, 1)
+                tr.beam.Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, t0),
+                    NumberSequenceKeypoint.new(1, t1),
+                })
+                local scale = math.max(0.15, 1 - fade * 0.7)
+                tr.beam.Width0 = tr.width * scale
+                tr.beam.Width1 = tr.width * 0.65 * scale
+                if tr.impact and tr.impact.Parent then
+                    local s = 0.38 * (1 - fade * 0.75)
+                    tr.impact.Size = Vector3.new(s, s, s)
+                    tr.impact.Transparency = 0.15 + fade * 0.85
+                end
+            end
+        end
+
+        for i = #active2D, 1, -1 do
+            local tr = active2D[i]
+            local alpha = (now - tr.born) / tr.life
+            if alpha >= 1 then
+                pcall(function() tr.line:Remove() end)
+                pcall(function() tr.outline:Remove() end)
+                pcall(function() if tr.impact then tr.impact:Destroy() end end)
+                table.remove(active2D, i)
+            else
+                local s0, s1 = clipAndProject(tr.p0, tr.p1)
+                local fade = math.clamp(1 - alpha, 0, 1)
+                if s0 and s1 then
+                    tr.outline.From = s0
+                    tr.outline.To = s1
+                    tr.outline.Color = Config.ESP.Colors.Outline
+                    tr.outline.Transparency = fade * 0.8
+                    tr.outline.Visible = true
+
+                    tr.line.From = s0
+                    tr.line.To = s1
+                    tr.line.Color = tr.color
+                    tr.line.Transparency = fade
+                    tr.line.Visible = true
+                else
+                    tr.outline.Visible = false
+                    tr.line.Visible = false
+                end
+                if tr.impact and tr.impact.Parent then
+                    local s = 0.38 * (1 - alpha * 0.75)
+                    tr.impact.Size = Vector3.new(s, s, s)
+                    tr.impact.Transparency = 0.15 + alpha * 0.85
+                end
+            end
+        end
     end
 
-    local color = isOwn and (didHitEntity and Config.Tracers.HighlightHits and Config.Tracers.HitColor or Config.Tracers.OwnColor) or Config.Tracers.EnemyColor
-    local life = math.max(0.15, Config.Tracers.Lifetime)
-    local now = os.clock()
-
-    local impactPart = nil
-    if Config.Tracers.ShowImpact and didHitSurface then
-        impactPart = Instance.new("Part")
-        impactPart.Name = "TracerImpact"
-        impactPart.Shape = Enum.PartType.Ball
-        impactPart.Material = Enum.Material.Neon
-        impactPart.Color = color
-        impactPart.Size = Vector3.new(0.38, 0.38, 0.38)
-        impactPart.Transparency = 0.15
-        impactPart.Anchored = true
-        impactPart.CanCollide = false
-        impactPart.CanQuery = false
-        impactPart.CanTouch = false
-        impactPart.CastShadow = false
-        impactPart.Position = endPos
-        impactPart.Parent = TracerFolder
-    end
-
-    if Config.Tracers.Style == "2D Line" then
-        local outline = NewDraw("Line", {
-            Visible = false,
-            Thickness = math.max(2.5, Config.Tracers.Width * 18 + 2),
-            Color = Config.ESP.Colors.Outline,
-            Transparency = 0.85,
-        })
-        local line = NewDraw("Line", {
-            Visible = false,
-            Thickness = math.max(1.2, Config.Tracers.Width * 18),
-            Color = color,
-            Transparency = 1,
-        })
-        table.insert(Active2DTracers, {
-            p0 = startPos,
-            p1 = endPos,
-            color = color,
-            born = now,
-            life = life,
-            line = line,
-            outline = outline,
-            impact = impactPart,
-        })
-    else
-        local host = Instance.new("Part")
-        host.Name = "TracerBeamHost"
-        host.Anchored = true
-        host.CanCollide = false
-        host.CanQuery = false
-        host.CanTouch = false
-        host.CastShadow = false
-        host.Transparency = 1
-        host.Size = Vector3.new(0.05, 0.05, 0.05)
-        host.CFrame = CFrame.new(startPos)
-        host.Parent = TracerFolder
-
-        local att0 = Instance.new("Attachment")
-        att0.WorldPosition = startPos
-        att0.Parent = host
-
-        local att1 = Instance.new("Attachment")
-        att1.WorldPosition = endPos
-        att1.Parent = host
-
-        local w = math.clamp(Config.Tracers.Width, 0.04, 0.8)
-        local beam = Instance.new("Beam")
-        beam.Attachment0 = att0
-        beam.Attachment1 = att1
-        beam.FaceCamera = true
-        beam.LightEmission = 1
-        beam.LightInfluence = 0
-        beam.Color = ColorSequence.new(color)
-        beam.Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0, 0.05),
-            NumberSequenceKeypoint.new(1, 0.35),
-        })
-        beam.Width0 = w
-        beam.Width1 = w * 0.65
-        beam.Segments = 1
-        beam.TextureSpeed = 0
-        beam.Parent = host
-
-        table.insert(Active3DTracers, {
-            host = host,
-            beam = beam,
-            impact = impactPart,
-            born = now,
-            life = life,
-            width = w,
-        })
-    end
-end
-
-local function ClipAndProjectSegment(p0, p1)
-    local camCF = Camera.CFrame
-    local local0 = camCF:PointToObjectSpace(p0)
-    local local1 = camCF:PointToObjectSpace(p1)
-    -- In Roblox camera space, forward is -Z
-    local nearZ = -0.15
-    if local0.Z > nearZ and local1.Z > nearZ then
-        return nil
-    end
-    if local0.Z > nearZ then
-        local t = (nearZ - local0.Z) / (local1.Z - local0.Z)
-        local0 = local0:Lerp(local1, t)
-    elseif local1.Z > nearZ then
-        local t = (nearZ - local1.Z) / (local0.Z - local1.Z)
-        local1 = local1:Lerp(local0, t)
-    end
-    local w0 = camCF:PointToWorldSpace(local0)
-    local w1 = camCF:PointToWorldSpace(local1)
-    local s0, z0 = ProjectPoint(w0)
-    local s1, z1 = ProjectPoint(w1)
-    if z0 <= 0.05 or z1 <= 0.05 then return nil end
-    return s0, s1
-end
-
-local function StepTracers()
-    local now = os.clock()
-
-    for i = #Active3DTracers, 1, -1 do
-        local tr = Active3DTracers[i]
-        local alpha = (now - tr.born) / tr.life
-        if alpha >= 1 or not tr.host or not tr.host.Parent then
+    function Tracers.Clear()
+        for i = #active3D, 1, -1 do
+            local tr = active3D[i]
             pcall(function() if tr.host then tr.host:Destroy() end end)
             pcall(function() if tr.impact then tr.impact:Destroy() end end)
-            table.remove(Active3DTracers, i)
-        else
-            local fade = math.clamp(alpha, 0, 1)
-            local t0 = math.clamp(0.05 + fade * 0.95, 0, 1)
-            local t1 = math.clamp(0.35 + fade * 0.65, 0, 1)
-            tr.beam.Transparency = NumberSequence.new({
-                NumberSequenceKeypoint.new(0, t0),
-                NumberSequenceKeypoint.new(1, t1),
-            })
-            local scale = math.max(0.15, 1 - fade * 0.7)
-            tr.beam.Width0 = tr.width * scale
-            tr.beam.Width1 = tr.width * 0.65 * scale
-            if tr.impact and tr.impact.Parent then
-                local s = 0.38 * (1 - fade * 0.75)
-                tr.impact.Size = Vector3.new(s, s, s)
-                tr.impact.Transparency = 0.15 + fade * 0.85
-            end
+            active3D[i] = nil
         end
-    end
-
-    for i = #Active2DTracers, 1, -1 do
-        local tr = Active2DTracers[i]
-        local alpha = (now - tr.born) / tr.life
-        if alpha >= 1 then
+        for i = #active2D, 1, -1 do
+            local tr = active2D[i]
             pcall(function() tr.line:Remove() end)
             pcall(function() tr.outline:Remove() end)
             pcall(function() if tr.impact then tr.impact:Destroy() end end)
-            table.remove(Active2DTracers, i)
-        else
-            local s0, s1 = ClipAndProjectSegment(tr.p0, tr.p1)
-            local fade = math.clamp(1 - alpha, 0, 1)
-            if s0 and s1 then
-                tr.outline.From = s0
-                tr.outline.To = s1
-                tr.outline.Color = Config.ESP.Colors.Outline
-                tr.outline.Transparency = fade * 0.8
-                tr.outline.Visible = true
-
-                tr.line.From = s0
-                tr.line.To = s1
-                tr.line.Color = tr.color
-                tr.line.Transparency = fade
-                tr.line.Visible = true
-            else
-                tr.outline.Visible = false
-                tr.line.Visible = false
-            end
-            if tr.impact and tr.impact.Parent then
-                local s = 0.38 * (1 - alpha * 0.75)
-                tr.impact.Size = Vector3.new(s, s, s)
-                tr.impact.Transparency = 0.15 + alpha * 0.85
-            end
+            active2D[i] = nil
         end
     end
-end
 
-local function ClearAllTracers()
-    for i = #Active3DTracers, 1, -1 do
-        local tr = Active3DTracers[i]
-        pcall(function() if tr.host then tr.host:Destroy() end end)
-        pcall(function() if tr.impact then tr.impact:Destroy() end end)
-        Active3DTracers[i] = nil
-    end
-    for i = #Active2DTracers, 1, -1 do
-        local tr = Active2DTracers[i]
-        pcall(function() tr.line:Remove() end)
-        pcall(function() tr.outline:Remove() end)
-        pcall(function() if tr.impact then tr.impact:Destroy() end end)
-        Active2DTracers[i] = nil
-    end
-end
-
-local function BindEnemyTracerListeners()
-    task.spawn(function()
-        local fRem = ReplicatedStorage:FindFirstChild("FirearmsRemotes") or ReplicatedStorage:WaitForChild("FirearmsRemotes", 15)
-        local shotFx = fRem and fRem:FindFirstChild("ShotEffect")
-        if shotFx and shotFx:IsA("RemoteEvent") then
-            AddConn(shotFx.OnClientEvent:Connect(function(plr, _, origin, vel, _, _, _, pellets)
-                if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
-                if plr == LocalPlayer then return end
-                if typeof(origin) == "Vector3" and typeof(vel) == "Vector3" then
-                    SpawnBulletTracer(origin, vel, false, false)
-                    if type(pellets) == "table" then
-                        for idx = 1, math.min(#pellets, 6) do
-                            local pv = pellets[idx]
-                            if typeof(pv) == "Vector3" then
-                                SpawnBulletTracer(origin, pv, false, false)
+    function Tracers.BindEnemyListeners()
+        task.spawn(function()
+            local fRem = ReplicatedStorage:FindFirstChild("FirearmsRemotes") or ReplicatedStorage:WaitForChild("FirearmsRemotes", 15)
+            local shotFx = fRem and fRem:FindFirstChild("ShotEffect")
+            if shotFx and shotFx:IsA("RemoteEvent") then
+                AddConn(shotFx.OnClientEvent:Connect(function(plr, _, origin, vel, _, _, _, pellets)
+                    if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
+                    if plr == LocalPlayer then return end
+                    if typeof(origin) == "Vector3" and typeof(vel) == "Vector3" then
+                        Tracers.Spawn(origin, vel, false, false)
+                        if type(pellets) == "table" then
+                            for idx = 1, math.min(#pellets, 6) do
+                                local pv = pellets[idx]
+                                if typeof(pv) == "Vector3" then
+                                    Tracers.Spawn(origin, pv, false, false)
+                                end
                             end
                         end
                     end
-                end
-            end))
-        end
+                end))
+            end
 
-        local dbRem = ReplicatedStorage:FindFirstChild("DoubleBarrelRemotes")
-        local dbFx = dbRem and dbRem:FindFirstChild("ShotEffect")
-        if dbFx and dbFx:IsA("RemoteEvent") then
-            AddConn(dbFx.OnClientEvent:Connect(function(plr, hits, _, origin)
-                if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
-                if plr == LocalPlayer or type(hits) ~= "table" or typeof(origin) ~= "Vector3" then return end
-                for idx = 1, math.min(#hits, 6) do
-                    local hp = hits[idx]
-                    if typeof(hp) == "Vector3" and (hp - origin).Magnitude > 1 then
-                        SpawnBulletTracer(origin, (hp - origin).Unit, false, false, hp)
+            local dbRem = ReplicatedStorage:FindFirstChild("DoubleBarrelRemotes")
+            local dbFx = dbRem and dbRem:FindFirstChild("ShotEffect")
+            if dbFx and dbFx:IsA("RemoteEvent") then
+                AddConn(dbFx.OnClientEvent:Connect(function(plr, hits, _, origin)
+                    if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
+                    if plr == LocalPlayer or type(hits) ~= "table" or typeof(origin) ~= "Vector3" then return end
+                    for idx = 1, math.min(#hits, 6) do
+                        local hp = hits[idx]
+                        if typeof(hp) == "Vector3" and (hp - origin).Magnitude > 1 then
+                            Tracers.Spawn(origin, (hp - origin).Unit, false, false, hp)
+                        end
                     end
-                end
-            end))
-        end
+                end))
+            end
 
-        local ppRem = ReplicatedStorage:FindFirstChild("PipePistolRemotes")
-        local ppFx = ppRem and ppRem:FindFirstChild("ShotEffect")
-        if ppFx and ppFx:IsA("RemoteEvent") then
-            AddConn(ppFx.OnClientEvent:Connect(function(plr, hits)
-                if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
-                if plr == LocalPlayer or type(hits) ~= "table" then return end
-                local ch = plr and plr.Character
-                local head = ch and ch:FindFirstChild("Head")
-                if not head then return end
-                local origin = head.Position
-                for idx = 1, math.min(#hits, 6) do
-                    local hp = hits[idx]
-                    if typeof(hp) == "Vector3" and (hp - origin).Magnitude > 1 then
-                        SpawnBulletTracer(origin, (hp - origin).Unit, false, false, hp)
+            local ppRem = ReplicatedStorage:FindFirstChild("PipePistolRemotes")
+            local ppFx = ppRem and ppRem:FindFirstChild("ShotEffect")
+            if ppFx and ppFx:IsA("RemoteEvent") then
+                AddConn(ppFx.OnClientEvent:Connect(function(plr, hits)
+                    if not Config.Tracers.Enabled or not Config.Tracers.EnemyTracers then return end
+                    if plr == LocalPlayer or type(hits) ~= "table" then return end
+                    local ch = plr and plr.Character
+                    local head = ch and ch:FindFirstChild("Head")
+                    if not head then return end
+                    local origin = head.Position
+                    for idx = 1, math.min(#hits, 6) do
+                        local hp = hits[idx]
+                        if typeof(hp) == "Vector3" and (hp - origin).Magnitude > 1 then
+                            Tracers.Spawn(origin, (hp - origin).Unit, false, false, hp)
+                        end
                     end
-                end
-            end))
-        end
-    end)
-end
+                end))
+            end
+        end)
+    end
+    return Tracers
+end)()
 
 local SilentState = {
     Active = false,
@@ -1637,7 +1661,7 @@ local function InstallSilentHook()
                 end
 
                 if Config.Tracers.Enabled and Config.Tracers.OwnTracers and typeof(tracerOrigin) == "Vector3" and typeof(tracerDir) == "Vector3" then
-                    task.spawn(SpawnBulletTracer, tracerOrigin, tracerDir, true, tracerIsBow)
+                    task.spawn(Tracers.Spawn, tracerOrigin, tracerDir, true, tracerIsBow)
                 end
 
                 if redirected then
@@ -2563,7 +2587,7 @@ local function IsCharacterDescendant(inst)
 end
 
 local function ApplyPotatoToInstance(inst)
-    if TracerFolder and inst:IsDescendantOf(TracerFolder) then return end
+    if Tracers.Folder and inst:IsDescendantOf(Tracers.Folder) then return end
     if inst:IsA("BasePart") then
         if IsCharacterDescendant(inst) then return end
         if not PotatoBackup.Parts[inst] then
@@ -3067,6 +3091,8 @@ end
 -- ============================================================================
 -- OCEL-HUB MONOCHROME UI (MOBILE-FIRST + PC, LOCKED SAFE-AREA LAYOUT + COLORS)
 -- ============================================================================
+local UI = (function()
+local UI = {}
 local DefaultTheme = {
     Bg = Color3.fromRGB(11, 11, 13),
     Surface = Color3.fromRGB(19, 19, 22),
@@ -3083,6 +3109,7 @@ local Theme = {}
 for k, v in pairs(DefaultTheme) do
     Theme[k] = v
 end
+UI.Theme = Theme
 
 local DefaultColors = {
     ESP = {
@@ -3130,6 +3157,7 @@ pcall(function()
     GuiRoot.ScreenInsets = Enum.ScreenInsets.None
     GuiRoot.ClipToDeviceSafeArea = false
 end)
+UI.GuiRoot = GuiRoot
 
 local function MountGui()
     local ok = pcall(function()
@@ -3183,6 +3211,7 @@ local function ClampToSafeBounds(uiObj)
     local clampedY = math.clamp(curY, minY, math.max(minY, maxY - h))
     uiObj.Position = UDim2.fromOffset(math.floor(clampedX + 0.5), math.floor(clampedY + 0.5))
 end
+UI.ClampToSafeBounds = ClampToSafeBounds
 
 -- Draggable helper (multi-touch safe, safe-area clamped, optional drag lock)
 local function MakeDraggable(handle, target, onTap, canDragFn)
@@ -3259,6 +3288,7 @@ Instance.new("UICorner", CounterPill).CornerRadius = UDim.new(1, 0)
 local CounterStroke = Instance.new("UIStroke", CounterPill)
 CounterStroke.Color = Theme.Border
 CounterStroke.Thickness = 1
+UI.CounterPill = CounterPill
 
 MakeDraggable(CounterPill, CounterPill, nil, function() return not Config.UI.LockHUD end)
 
@@ -3280,6 +3310,8 @@ Instance.new("UICorner", AimFloatBtn).CornerRadius = UDim.new(1, 0)
 local AimFloatStroke = Instance.new("UIStroke", AimFloatBtn)
 AimFloatStroke.Color = Theme.Border
 AimFloatStroke.Thickness = 1.8
+UI.AimFloatBtn = AimFloatBtn
+UI.AimFloatStroke = AimFloatStroke
 
 do
     local dragStart, startX, startY, moved, activeInput = nil, 0, 0, false, nil
@@ -3333,6 +3365,7 @@ Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
 local PanelStroke = Instance.new("UIStroke", Panel)
 PanelStroke.Color = Theme.Border
 PanelStroke.Thickness = 1
+UI.Panel = Panel
 
 local function LayoutUI(resetPositions)
     local vp, minX, minY, maxX, maxY = GetSafeBounds()
@@ -3365,6 +3398,7 @@ local function LayoutUI(resetPositions)
     ClampToSafeBounds(AimFloatBtn)
     ClampToSafeBounds(Panel)
 end
+UI.LayoutUI = LayoutUI
 
 LayoutUI(true)
 
@@ -3374,6 +3408,7 @@ local function BindViewportListener(cam)
         LayoutUI(false)
     end))
 end
+UI.BindViewportListener = BindViewportListener
 BindViewportListener(Camera)
 
 MakeDraggable(TogglePill, TogglePill, function()
@@ -3449,6 +3484,7 @@ UnloadBtn.TextColor3 = Theme.TextDim
 UnloadBtn.Text = "UNLOAD"
 UnloadBtn.Parent = Header
 Instance.new("UICorner", UnloadBtn).CornerRadius = UDim.new(0, 6)
+UI.UnloadBtn = UnloadBtn
 
 MakeDraggable(Header, Panel, nil, function() return true end)
 
@@ -3518,7 +3554,6 @@ end
 
 local CurrentTab = "ESP"
 local TabBtnESP, TabBtnAim, TabBtnMisc, TabBtnColors
-local PickerOverlay = nil
 
 local function SyncTabsTheme()
     local tabs = {
@@ -3537,8 +3572,8 @@ end
 
 local function SelectTab(which)
     CurrentTab = which
-    if PickerOverlay then
-        PickerOverlay.Visible = false
+    if UI.PickerOverlay then
+        UI.PickerOverlay.Visible = false
     end
     SyncTabsTheme()
 end
@@ -3857,6 +3892,7 @@ end
 -- ============================================================================
 -- IN-PANEL HSV COLOR PICKER MODAL (MOBILE-SAFE, NEVER FLOATS OFF-SCREEN)
 -- ============================================================================
+local OpenColorPicker = (function()
 local ColorToHex = function(c)
     return string.format("#%02X%02X%02X", math.clamp(math.round(c.R * 255), 0, 255), math.clamp(math.round(c.G * 255), 0, 255), math.clamp(math.round(c.B * 255), 0, 255))
 end
@@ -3873,7 +3909,7 @@ local HexToColor = function(hex)
     return nil
 end
 
-PickerOverlay = Instance.new("Frame")
+local PickerOverlay = Instance.new("Frame")
 PickerOverlay.Size = UDim2.new(1, 0, 1, -39)
 PickerOverlay.Position = UDim2.fromOffset(0, 39)
 PickerOverlay.BackgroundColor3 = Theme.Bg
@@ -3883,6 +3919,7 @@ PickerOverlay.Active = true
 PickerOverlay.Visible = false
 PickerOverlay.ZIndex = 20
 PickerOverlay.Parent = Panel
+UI.PickerOverlay = PickerOverlay
 
 local PickerHeader = Instance.new("Frame")
 PickerHeader.Size = UDim2.new(1, -16, 0, 32)
@@ -4171,7 +4208,7 @@ do
     end))
 end
 
-local function OpenColorPicker(title, getColor, setColor, onUpdate)
+return function(title, getColor, setColor, onUpdate)
     PickerTitle.Text = string.upper(title)
     PickerState.onChange = function(c)
         setColor(c)
@@ -4180,6 +4217,7 @@ local function OpenColorPicker(title, getColor, setColor, onUpdate)
     SetPickerColor(getColor())
     PickerOverlay.Visible = true
 end
+end)()
 
 local function AddColorRow(parent, label, getColor, setColor, afterChange)
     local row = Instance.new("TextButton")
@@ -4297,7 +4335,7 @@ AddToggle(AimTabPage, "Sticky Target", function() return Config.Aimbot.StickyTar
 AddSectionHeader(MiscTabPage, "Bullet Tracers")
 AddToggle(MiscTabPage, "Bullet Tracers", function() return Config.Tracers.Enabled end, function(v)
     Config.Tracers.Enabled = v
-    if not v then ClearAllTracers() end
+    if not v then Tracers.Clear() end
 end)
 AddToggle(MiscTabPage, "Own Tracers", function() return Config.Tracers.OwnTracers end, function(v) Config.Tracers.OwnTracers = v end)
 AddToggle(MiscTabPage, "Enemy Tracers", function() return Config.Tracers.EnemyTracers end, function(v) Config.Tracers.EnemyTracers = v end)
@@ -4306,7 +4344,7 @@ AddToggle(MiscTabPage, "Highlight Hit Target", function() return Config.Tracers.
 AddToggle(MiscTabPage, "Impact Marker", function() return Config.Tracers.ShowImpact end, function(v) Config.Tracers.ShowImpact = v end)
 AddCycle(MiscTabPage, "Tracer Style", { "3D Beam", "2D Line" }, function() return Config.Tracers.Style end, function(v)
     Config.Tracers.Style = v
-    ClearAllTracers()
+    Tracers.Clear()
 end)
 AddSlider(MiscTabPage, "Tracer Lifetime (s)", 0.2, 3.0, 0.05, function() return Config.Tracers.Lifetime end, function(v) Config.Tracers.Lifetime = v end)
 AddSlider(MiscTabPage, "Tracer Width", 0.05, 0.50, 0.05, function() return Config.Tracers.Width end, function(v) Config.Tracers.Width = v end)
@@ -4436,6 +4474,8 @@ AddColorRow(ColorsTabPage, "UI Background", function() return Theme.Bg end, func
 AddColorRow(ColorsTabPage, "UI Surface", function() return Theme.Surface end, function(v) Theme.Surface = v end, RefreshTheme)
 AddColorRow(ColorsTabPage, "UI Border", function() return Theme.Border end, function(v) Theme.Border = v end, RefreshTheme)
 AddColorRow(ColorsTabPage, "UI Text", function() return Theme.Text end, function(v) Theme.Text = v end, RefreshTheme)
+return UI
+end)()
 
 -- ============================================================================
 -- LIFECYCLE & RENDER STEP
@@ -4512,17 +4552,17 @@ AddConn(LocalPlayer:GetAttributeChangedSignal("TeamMates"):Connect(RefreshTeamma
 
 AddConn(Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
     Camera = Workspace.CurrentCamera
-    BindViewportListener(Camera)
-    LayoutUI(false)
+    UI.BindViewportListener(Camera)
+    UI.LayoutUI(false)
 end))
 
 AddConn(UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
     if input.KeyCode == Config.UI.ToggleKey or input.KeyCode == Config.UI.AltToggleKey then
         Config.UI.Open = not Config.UI.Open
-        Panel.Visible = Config.UI.Open
+        UI.Panel.Visible = Config.UI.Open
         if Config.UI.Open then
-            ClampToSafeBounds(Panel)
+            UI.ClampToSafeBounds(UI.Panel)
         end
     end
 end))
@@ -4530,7 +4570,7 @@ end))
 InstallViewSpoof()
 InstallSilentHook()
 BindBowFlightListener()
-BindEnemyTracerListeners()
+Tracers.BindEnemyListeners()
 InstallTriggerBotHook()
 
 WatchWeaponContainer(LocalPlayer:FindFirstChildOfClass("Backpack"))
@@ -4559,7 +4599,7 @@ local PRE_INVIS_NAME = "OcelHubPreInvis"
 local LastCounterAt = 0
 
 local function UpdatePlayerCounter()
-    CounterPill.Visible = Config.ESP.PlayerCounter
+    UI.CounterPill.Visible = Config.ESP.PlayerCounter
     if not Config.ESP.PlayerCounter or not Camera then return end
     local now = os.clock()
     if now - LastCounterAt < 0.2 then return end
@@ -4597,7 +4637,7 @@ local function UpdatePlayerCounter()
         end
     end
 
-    CounterPill.Text = string.format("PLAYERS: %d · NEAR: %d · BOTS: %d", totalPlayers, nearEnemies, nearBots)
+    UI.CounterPill.Text = string.format("PLAYERS: %d · NEAR: %d · BOTS: %d", totalPlayers, nearEnemies, nearBots)
 end
 
 RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value - 1, function(dt)
@@ -4621,7 +4661,7 @@ RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value - 1, funct
     end
 
     StepAimbot(dt)
-    StepTracers()
+    Tracers.Step()
     StepTriggerBot()
     StepFullbright()
     StepThirdPerson()
@@ -4630,11 +4670,11 @@ RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value - 1, funct
     StepNoJumpCooldown()
     UpdatePlayerCounter()
 
-    if AimFloatBtn.Visible then
+    if UI.AimFloatBtn.Visible then
         local active = IsAimActive()
-        AimFloatBtn.BackgroundColor3 = active and Theme.Accent or Theme.Bg
-        AimFloatBtn.TextColor3 = active and Theme.Bg or Theme.Accent
-        AimFloatStroke.Color = AimHasLock and Config.Aimbot.LockColor or (active and Theme.Accent or Theme.Border)
+        UI.AimFloatBtn.BackgroundColor3 = active and UI.Theme.Accent or UI.Theme.Bg
+        UI.AimFloatBtn.TextColor3 = active and UI.Theme.Bg or UI.Theme.Accent
+        UI.AimFloatStroke.Color = AimHasLock and Config.Aimbot.LockColor or (active and UI.Theme.Accent or UI.Theme.Border)
     end
 end)
 
@@ -4706,13 +4746,13 @@ local function Unload()
     table.clear(EntityPool)
     table.clear(VelocityCache)
 
-    ClearAllTracers()
-    pcall(function() if TracerFolder then TracerFolder:Destroy() end end)
+    Tracers.Clear()
+    pcall(function() if Tracers.Folder then Tracers.Folder:Destroy() end end)
 
     pcall(function() FOVCircleOutline:Remove() end)
     pcall(function() FOVCircle:Remove() end)
     pcall(function() SilentSnapline:Remove() end)
-    pcall(function() GuiRoot:Destroy() end)
+    pcall(function() UI.GuiRoot:Destroy() end)
 
     if getgenv and getgenv()._OcelHubUnload == Unload then
         getgenv()._OcelHubUnload = nil
@@ -4722,4 +4762,4 @@ end
 if getgenv then
     getgenv()._OcelHubUnload = Unload
 end
-AddConn(UnloadBtn.Activated:Connect(Unload))
+AddConn(UI.UnloadBtn.Activated:Connect(Unload))
