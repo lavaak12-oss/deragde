@@ -208,10 +208,7 @@ local AMMO_SPEED_MULT = {
 
 local BBOX_PARTS = {
     "Head", "UpperTorso", "LowerTorso", "Torso",
-    "LeftUpperArm", "LeftLowerArm", "LeftHand",
-    "RightUpperArm", "RightLowerArm", "RightHand",
-    "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
-    "RightUpperLeg", "RightLowerLeg", "RightFoot",
+    "LeftHand", "RightHand", "LeftFoot", "RightFoot",
     "Left Arm", "Right Arm", "Left Leg", "Right Leg",
 }
 
@@ -230,6 +227,7 @@ local ESPPool = {}          -- [Player] -> ESP
 local EntityPool = {}       -- [Model] -> { entry = ESP, kind = "Bot"|"Sleeper" }
 local TeammateIds = {}      -- [UserId] = true
 local VelocityCache = {}    -- [Model] -> { pos = Vector3, t = number, vel = Vector3 }
+local VisibilityCache = setmetatable({}, { __mode = "k" }) -- [Model] -> { vis = bool, t = number }
 local LockedTarget = nil
 local AimButtonHeld = false
 local AimButtonToggled = false
@@ -469,101 +467,227 @@ local function HealthColor(ratio)
 end
 
 -- ============================================================================
--- DRAWING POOL (ESP)
+-- NATIVE SCREENGUI OVERLAY ROOT + ZERO-LAG ESP POOL
 -- ============================================================================
-local function NewDraw(kind, props)
-    if type(Drawing) ~= "table" and type(Drawing) ~= "userdata" then
-        return setmetatable({ Visible = false, TextBounds = Vector2.zero, Remove = function() end }, {
-            __index = function() return nil end,
-            __newindex = function() end,
-        })
+local GuiRoot = Instance.new("ScreenGui")
+GuiRoot.Name = "OcelHub"
+GuiRoot.ResetOnSpawn = false
+GuiRoot.IgnoreGuiInset = true
+GuiRoot.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+GuiRoot.DisplayOrder = 999
+
+do
+    local ok = pcall(function()
+        if type(gethui) == "function" then
+            GuiRoot.Parent = gethui()
+        else
+            GuiRoot.Parent = CoreGui
+        end
+    end)
+    if not ok or not GuiRoot.Parent then
+        GuiRoot.Parent = LocalPlayer:WaitForChild("PlayerGui")
     end
-    local ok, obj = pcall(Drawing.new, kind)
-    if not ok or not obj then
-        return setmetatable({ Visible = false, TextBounds = Vector2.zero, Remove = function() end }, {
-            __index = function() return nil end,
-            __newindex = function() end,
-        })
+end
+
+local ESPContainer = Instance.new("Frame")
+ESPContainer.Name = "ESPLayer"
+ESPContainer.Size = UDim2.fromScale(1, 1)
+ESPContainer.Position = UDim2.fromOffset(0, 0)
+ESPContainer.BackgroundTransparency = 1
+ESPContainer.Active = false
+ESPContainer.ZIndex = 1
+ESPContainer.Parent = GuiRoot
+
+local function SetLineFrame(frame, pA, pB, color, thickness, transparency)
+    local dx = pB.X - pA.X
+    local dy = pB.Y - pA.Y
+    local len = math.sqrt(dx * dx + dy * dy)
+    if len < 0.5 then
+        frame.Visible = false
+        return
     end
-    for k, v in pairs(props) do
-        pcall(function()
-            obj[k] = v
-        end)
+    frame.Position = UDim2.fromOffset((pA.X + pB.X) * 0.5, (pA.Y + pB.Y) * 0.5)
+    frame.Size = UDim2.fromOffset(len, thickness)
+    frame.Rotation = math.deg(math.atan2(dy, dx))
+    frame.BackgroundColor3 = color
+    if transparency ~= nil then
+        frame.BackgroundTransparency = transparency
     end
-    return obj
+    frame.Visible = true
+end
+
+local function IsCharVisibleCached(head, char)
+    if not head then return false end
+    local now = os.clock()
+    local rec = VisibilityCache[char]
+    if rec and (now - rec.t) < 0.08 then
+        return rec.vis
+    end
+    local vis = IsPartVisible(head, char)
+    VisibilityCache[char] = { vis = vis, t = now + math.random() * 0.02 }
+    return vis
 end
 
 local function CreateESPEntry()
-    local entry = {
-        BoxFill = NewDraw("Square", { Visible = false, Filled = true, Thickness = 0, Transparency = 0.10 }),
-        BoxOutline = NewDraw("Square", { Visible = false, Filled = false, Thickness = 3, Color = Config.ESP.Colors.Outline }),
-        Box = NewDraw("Square", { Visible = false, Filled = false, Thickness = 1 }),
-        CornersOutline = {},
-        Corners = {},
-        SkeletonOutline = {},
-        Skeleton = {},
-        HeadDotOutline = NewDraw("Circle", { Visible = false, Filled = false, Thickness = 2.5, NumSides = 20, Color = Config.ESP.Colors.Outline }),
-        HeadDot = NewDraw("Circle", { Visible = false, Filled = false, Thickness = 1.2, NumSides = 20 }),
-        HPBack = NewDraw("Square", { Visible = false, Filled = true, Thickness = 0, Color = Config.ESP.Colors.Outline }),
-        HPFill = NewDraw("Square", { Visible = false, Filled = true, Thickness = 0 }),
-        HPText = NewDraw("Text", { Visible = false, Size = 12, Center = false, Outline = true, Font = 2, Color = Config.ESP.Colors.Text }),
-        NameText = NewDraw("Text", { Visible = false, Size = 13, Center = true, Outline = true, Font = 2, Color = Config.ESP.Colors.Text }),
-        SubText = NewDraw("Text", { Visible = false, Size = 12, Center = true, Outline = true, Font = 2, Color = Color3.fromRGB(210, 210, 210) }),
-    }
+    local root = Instance.new("Frame")
+    root.Size = UDim2.fromScale(1, 1)
+    root.BackgroundTransparency = 1
+    root.Active = false
+    root.Visible = false
+    root.ZIndex = 1
+    root.Parent = ESPContainer
 
+    local boxFill = Instance.new("Frame")
+    boxFill.BorderSizePixel = 0
+    boxFill.Active = false
+    boxFill.Visible = false
+    boxFill.ZIndex = 1
+    boxFill.Parent = root
+
+    local boxOut = Instance.new("Frame")
+    boxOut.BackgroundTransparency = 1
+    boxOut.Active = false
+    boxOut.Visible = false
+    boxOut.ZIndex = 2
+    boxOut.Parent = root
+    local boxOutStroke = Instance.new("UIStroke", boxOut)
+    boxOutStroke.Thickness = 2.6
+    boxOutStroke.Color = Config.ESP.Colors.Outline
+
+    local box = Instance.new("Frame")
+    box.BackgroundTransparency = 1
+    box.Active = false
+    box.Visible = false
+    box.ZIndex = 3
+    box.Parent = root
+    local boxStroke = Instance.new("UIStroke", box)
+    boxStroke.Thickness = 1.2
+
+    local corners = {}
+    local cornerStrokes = {}
     for i = 1, 8 do
-        entry.CornersOutline[i] = NewDraw("Line", { Visible = false, Thickness = 3, Color = Config.ESP.Colors.Outline })
-        entry.Corners[i] = NewDraw("Line", { Visible = false, Thickness = 1.3 })
+        local c = Instance.new("Frame")
+        c.BorderSizePixel = 0
+        c.Active = false
+        c.Visible = false
+        c.ZIndex = 3
+        c.Parent = root
+        local st = Instance.new("UIStroke", c)
+        st.Thickness = 0.9
+        st.Color = Config.ESP.Colors.Outline
+        corners[i] = c
+        cornerStrokes[i] = st
     end
 
+    local skeleton = {}
+    local skelStrokes = {}
     for i = 1, #R15_BONES do
-        entry.SkeletonOutline[i] = NewDraw("Line", { Visible = false, Thickness = 3.2, Color = Config.ESP.Colors.Outline })
-        entry.Skeleton[i] = NewDraw("Line", { Visible = false, Thickness = 1.5 })
+        local ln = Instance.new("Frame")
+        ln.AnchorPoint = Vector2.new(0.5, 0.5)
+        ln.BorderSizePixel = 0
+        ln.Active = false
+        ln.Visible = false
+        ln.ZIndex = 2
+        ln.Parent = root
+        local st = Instance.new("UIStroke", ln)
+        st.Thickness = 0.8
+        st.Color = Config.ESP.Colors.Outline
+        skeleton[i] = ln
+        skelStrokes[i] = st
     end
 
-    return entry
+    local headDot = Instance.new("Frame")
+    headDot.AnchorPoint = Vector2.new(0.5, 0.5)
+    headDot.BackgroundTransparency = 1
+    headDot.Active = false
+    headDot.Visible = false
+    headDot.ZIndex = 3
+    headDot.Parent = root
+    Instance.new("UICorner", headDot).CornerRadius = UDim.new(1, 0)
+    local headDotStroke = Instance.new("UIStroke", headDot)
+    headDotStroke.Thickness = 1.4
+
+    local hpBack = Instance.new("Frame")
+    hpBack.BorderSizePixel = 0
+    hpBack.BackgroundColor3 = Config.ESP.Colors.Outline
+    hpBack.Active = false
+    hpBack.Visible = false
+    hpBack.ZIndex = 2
+    hpBack.Parent = root
+
+    local hpFill = Instance.new("Frame")
+    hpFill.BorderSizePixel = 0
+    hpFill.Active = false
+    hpFill.Visible = false
+    hpFill.ZIndex = 3
+    hpFill.Parent = root
+
+    local hpText = Instance.new("TextLabel")
+    hpText.AnchorPoint = Vector2.new(1, 0.5)
+    hpText.Size = UDim2.fromOffset(48, 14)
+    hpText.BackgroundTransparency = 1
+    hpText.Font = Enum.Font.GothamBold
+    hpText.TextSize = 11
+    hpText.TextXAlignment = Enum.TextXAlignment.Right
+    hpText.TextStrokeTransparency = 0.25
+    hpText.Active = false
+    hpText.Visible = false
+    hpText.ZIndex = 4
+    hpText.Parent = root
+
+    local nameText = Instance.new("TextLabel")
+    nameText.AnchorPoint = Vector2.new(0.5, 1)
+    nameText.Size = UDim2.fromOffset(200, 16)
+    nameText.BackgroundTransparency = 1
+    nameText.Font = Enum.Font.GothamBold
+    nameText.TextSize = IsMobile and 11 or 12
+    nameText.TextStrokeTransparency = 0.25
+    nameText.Active = false
+    nameText.Visible = false
+    nameText.ZIndex = 4
+    nameText.Parent = root
+
+    local subText = Instance.new("TextLabel")
+    subText.AnchorPoint = Vector2.new(0.5, 0)
+    subText.Size = UDim2.fromOffset(220, 14)
+    subText.BackgroundTransparency = 1
+    subText.Font = Enum.Font.GothamMedium
+    subText.TextSize = IsMobile and 10 or 11
+    subText.TextStrokeTransparency = 0.25
+    subText.Active = false
+    subText.Visible = false
+    subText.ZIndex = 4
+    subText.Parent = root
+
+    return {
+        Root = root,
+        BoxFill = boxFill,
+        BoxOutline = boxOut,
+        BoxOutStroke = boxOutStroke,
+        Box = box,
+        BoxStroke = boxStroke,
+        Corners = corners,
+        CornerStrokes = cornerStrokes,
+        Skeleton = skeleton,
+        SkelStrokes = skelStrokes,
+        HeadDot = headDot,
+        HeadDotStroke = headDotStroke,
+        HPBack = hpBack,
+        HPFill = hpFill,
+        HPText = hpText,
+        NameText = nameText,
+        SubText = subText,
+    }
 end
 
 local function HideESPEntry(entry)
-    entry.BoxFill.Visible = false
-    entry.BoxOutline.Visible = false
-    entry.Box.Visible = false
-    entry.HeadDotOutline.Visible = false
-    entry.HeadDot.Visible = false
-    entry.HPBack.Visible = false
-    entry.HPFill.Visible = false
-    entry.HPText.Visible = false
-    entry.NameText.Visible = false
-    entry.SubText.Visible = false
-    for i = 1, 8 do
-        entry.CornersOutline[i].Visible = false
-        entry.Corners[i].Visible = false
-    end
-    for i = 1, #entry.Skeleton do
-        entry.SkeletonOutline[i].Visible = false
-        entry.Skeleton[i].Visible = false
-    end
+    entry.Root.Visible = false
 end
 
 local function DestroyESPEntry(entry)
     pcall(function()
-        entry.BoxFill:Remove()
-        entry.BoxOutline:Remove()
-        entry.Box:Remove()
-        entry.HeadDotOutline:Remove()
-        entry.HeadDot:Remove()
-        entry.HPBack:Remove()
-        entry.HPFill:Remove()
-        entry.HPText:Remove()
-        entry.NameText:Remove()
-        entry.SubText:Remove()
-        for i = 1, 8 do
-            entry.CornersOutline[i]:Remove()
-            entry.Corners[i]:Remove()
-        end
-        for i = 1, #entry.Skeleton do
-            entry.SkeletonOutline[i]:Remove()
-            entry.Skeleton[i]:Remove()
+        if entry.Root then
+            entry.Root:Destroy()
         end
     end)
 end
@@ -571,28 +695,26 @@ end
 local function DrawCorners(entry, x, y, w, h, color)
     local cw = math.max(4, math.min(w * 0.28, 18))
     local ch = math.max(4, math.min(h * 0.28, 18))
-    local segs = {
-        { Vector2.new(x, y), Vector2.new(x + cw, y) },
-        { Vector2.new(x, y), Vector2.new(x, y + ch) },
-        { Vector2.new(x + w, y), Vector2.new(x + w - cw, y) },
-        { Vector2.new(x + w, y), Vector2.new(x + w, y + ch) },
-        { Vector2.new(x, y + h), Vector2.new(x + cw, y + h) },
-        { Vector2.new(x, y + h), Vector2.new(x, y + h - ch) },
-        { Vector2.new(x + w, y + h), Vector2.new(x + w - cw, y + h) },
-        { Vector2.new(x + w, y + h), Vector2.new(x + w, y + h - ch) },
+    local t = 1.5
+    local outlineCol = Config.ESP.Colors.Outline
+    local rects = {
+        { x, y, cw, t },
+        { x, y, t, ch },
+        { x + w - cw, y, cw, t },
+        { x + w - t, y, t, ch },
+        { x, y + h - t, cw, t },
+        { x, y + h - ch, t, ch },
+        { x + w - cw, y + h - t, cw, t },
+        { x + w - t, y + h - ch, t, ch },
     }
     for i = 1, 8 do
-        local a, b = segs[i][1], segs[i][2]
-        local ol = entry.CornersOutline[i]
-        ol.From = a
-        ol.To = b
-        ol.Color = Config.ESP.Colors.Outline
-        ol.Visible = true
-        local ln = entry.Corners[i]
-        ln.From = a
-        ln.To = b
-        ln.Color = color
-        ln.Visible = true
+        local r = rects[i]
+        local c = entry.Corners[i]
+        c.Position = UDim2.fromOffset(r[1], r[2])
+        c.Size = UDim2.fromOffset(r[3], r[4])
+        c.BackgroundColor3 = color
+        entry.CornerStrokes[i].Color = outlineCol
+        c.Visible = true
     end
 end
 
@@ -615,15 +737,17 @@ local function RenderModelESP(entry, char, opts)
         return
     end
 
+    entry.Root.Visible = true
     local head = char:FindFirstChild("Head")
     local mainColor = opts.mainColor
     local skelColor = opts.skelColor
+    local outlineColor = Config.ESP.Colors.Outline
 
     if Config.ESP.Box and Config.ESP.BoxFill then
-        entry.BoxFill.Position = Vector2.new(x, y)
-        entry.BoxFill.Size = Vector2.new(w, h)
-        entry.BoxFill.Color = mainColor
-        entry.BoxFill.Transparency = Config.ESP.BoxFillAlpha
+        entry.BoxFill.Position = UDim2.fromOffset(x, y)
+        entry.BoxFill.Size = UDim2.fromOffset(w, h)
+        entry.BoxFill.BackgroundColor3 = mainColor
+        entry.BoxFill.BackgroundTransparency = 1 - Config.ESP.BoxFillAlpha
         entry.BoxFill.Visible = true
     else
         entry.BoxFill.Visible = false
@@ -632,17 +756,16 @@ local function RenderModelESP(entry, char, opts)
     if Config.ESP.Box then
         if Config.ESP.BoxStyle == "Full" then
             for i = 1, 8 do
-                entry.CornersOutline[i].Visible = false
                 entry.Corners[i].Visible = false
             end
-            entry.BoxOutline.Position = Vector2.new(x, y)
-            entry.BoxOutline.Size = Vector2.new(w, h)
-            entry.BoxOutline.Color = Config.ESP.Colors.Outline
+            entry.BoxOutline.Position = UDim2.fromOffset(x, y)
+            entry.BoxOutline.Size = UDim2.fromOffset(w, h)
+            entry.BoxOutStroke.Color = outlineColor
             entry.BoxOutline.Visible = true
 
-            entry.Box.Position = Vector2.new(x, y)
-            entry.Box.Size = Vector2.new(w, h)
-            entry.Box.Color = mainColor
+            entry.Box.Position = UDim2.fromOffset(x, y)
+            entry.Box.Size = UDim2.fromOffset(w, h)
+            entry.BoxStroke.Color = mainColor
             entry.Box.Visible = true
         else
             entry.BoxOutline.Visible = false
@@ -653,7 +776,6 @@ local function RenderModelESP(entry, char, opts)
         entry.BoxOutline.Visible = false
         entry.Box.Visible = false
         for i = 1, 8 do
-            entry.CornersOutline[i].Visible = false
             entry.Corners[i].Visible = false
         end
     end
@@ -663,7 +785,6 @@ local function RenderModelESP(entry, char, opts)
         local lt = char:FindFirstChild("LowerTorso")
         local thick = math.max(1.0, Config.ESP.SkeletonThickness * math.clamp(h / 75, 0.7, 1))
         local useOutline = (h >= 54)
-        local outlineThick = thick + 1.6
         local segs = {}
 
         if ut and lt and ut:IsA("BasePart") and lt:IsA("BasePart") then
@@ -717,38 +838,24 @@ local function RenderModelESP(entry, char, opts)
 
         for i = 1, #entry.Skeleton do
             local seg = segs[i]
+            local ln = entry.Skeleton[i]
             if seg then
                 local posA, zA = ProjectPoint(seg[1])
                 local posB, zB = ProjectPoint(seg[2])
                 if zA > 0.2 and zB > 0.2 then
-                    if useOutline then
-                        local ol = entry.SkeletonOutline[i]
-                        ol.From = posA
-                        ol.To = posB
-                        ol.Thickness = outlineThick
-                        ol.Color = Config.ESP.Colors.Outline
-                        ol.Visible = true
-                    else
-                        entry.SkeletonOutline[i].Visible = false
-                    end
-                    local ln = entry.Skeleton[i]
-                    ln.From = posA
-                    ln.To = posB
-                    ln.Color = skelColor
-                    ln.Thickness = thick
-                    ln.Visible = true
+                    local st = entry.SkelStrokes[i]
+                    st.Color = outlineColor
+                    st.Transparency = useOutline and 0 or 1
+                    SetLineFrame(ln, posA, posB, skelColor, thick, 0)
                 else
-                    entry.SkeletonOutline[i].Visible = false
-                    entry.Skeleton[i].Visible = false
+                    ln.Visible = false
                 end
             else
-                entry.SkeletonOutline[i].Visible = false
-                entry.Skeleton[i].Visible = false
+                ln.Visible = false
             end
         end
     else
         for i = 1, #entry.Skeleton do
-            entry.SkeletonOutline[i].Visible = false
             entry.Skeleton[i].Visible = false
         end
     end
@@ -757,21 +864,14 @@ local function RenderModelESP(entry, char, opts)
         local hp, hz = ProjectPoint(head.Position)
         if hz > 0.2 then
             local radius = math.clamp((head.Size.Y * 0.5 / hz) * Camera.ViewportSize.Y * 0.65, 2.5, 24)
-            entry.HeadDotOutline.Position = hp
-            entry.HeadDotOutline.Radius = radius
-            entry.HeadDotOutline.Color = Config.ESP.Colors.Outline
-            entry.HeadDotOutline.Visible = true
-
-            entry.HeadDot.Position = hp
-            entry.HeadDot.Radius = radius
-            entry.HeadDot.Color = mainColor
+            entry.HeadDot.Position = UDim2.fromOffset(hp.X, hp.Y)
+            entry.HeadDot.Size = UDim2.fromOffset(radius * 2, radius * 2)
+            entry.HeadDotStroke.Color = mainColor
             entry.HeadDot.Visible = true
         else
-            entry.HeadDotOutline.Visible = false
             entry.HeadDot.Visible = false
         end
     else
-        entry.HeadDotOutline.Visible = false
         entry.HeadDot.Visible = false
     end
 
@@ -783,23 +883,23 @@ local function RenderModelESP(entry, char, opts)
         local barX = x - 6
         local fillH = math.max(1, h * hpRatio)
         local fillY = y + (h - fillH)
+        local hpCol = HealthColor(hpRatio)
 
-        entry.HPBack.Position = Vector2.new(barX - 1, y - 1)
-        entry.HPBack.Size = Vector2.new(barW + 2, h + 2)
-        entry.HPBack.Color = Config.ESP.Colors.Outline
+        entry.HPBack.Position = UDim2.fromOffset(barX - 1, y - 1)
+        entry.HPBack.Size = UDim2.fromOffset(barW + 2, h + 2)
+        entry.HPBack.BackgroundColor3 = outlineColor
         entry.HPBack.Visible = true
 
-        entry.HPFill.Position = Vector2.new(barX, fillY)
-        entry.HPFill.Size = Vector2.new(barW, fillH)
-        entry.HPFill.Color = HealthColor(hpRatio)
+        entry.HPFill.Position = UDim2.fromOffset(barX, fillY)
+        entry.HPFill.Size = UDim2.fromOffset(barW, fillH)
+        entry.HPFill.BackgroundColor3 = hpCol
         entry.HPFill.Visible = true
 
         if Config.ESP.HealthText and hp < maxHp * 0.99 then
             entry.HPText.Text = tostring(math.ceil(hp))
-            local tbOk, tb = pcall(function() return entry.HPText.TextBounds end)
-            local tw = (tbOk and tb and tb.X) or (#entry.HPText.Text * 7)
-            entry.HPText.Position = Vector2.new(barX - 4 - tw, fillY - 6)
-            entry.HPText.Color = HealthColor(hpRatio)
+            entry.HPText.Position = UDim2.fromOffset(barX - 3, fillY)
+            entry.HPText.TextColor3 = hpCol
+            entry.HPText.TextStrokeColor3 = outlineColor
             entry.HPText.Visible = true
         else
             entry.HPText.Visible = false
@@ -812,8 +912,9 @@ local function RenderModelESP(entry, char, opts)
 
     if Config.ESP.Name then
         entry.NameText.Text = opts.label
-        entry.NameText.Position = Vector2.new(x + w * 0.5, y - 16)
-        entry.NameText.Color = opts.textColor or Config.ESP.Colors.Text
+        entry.NameText.Position = UDim2.fromOffset(x + w * 0.5, y - 2)
+        entry.NameText.TextColor3 = opts.textColor or Config.ESP.Colors.Text
+        entry.NameText.TextStrokeColor3 = outlineColor
         entry.NameText.Visible = true
     else
         entry.NameText.Visible = false
@@ -830,8 +931,9 @@ local function RenderModelESP(entry, char, opts)
     end
     if #subParts > 0 then
         entry.SubText.Text = table.concat(subParts, " · ")
-        entry.SubText.Position = Vector2.new(x + w * 0.5, y + h + 2)
-        entry.SubText.Color = Config.ESP.Colors.SubText
+        entry.SubText.Position = UDim2.fromOffset(x + w * 0.5, y + h + 2)
+        entry.SubText.TextColor3 = Config.ESP.Colors.SubText
+        entry.SubText.TextStrokeColor3 = outlineColor
         entry.SubText.Visible = true
     else
         entry.SubText.Visible = false
@@ -870,7 +972,7 @@ local function UpdatePlayerESP(player, entry)
         mainColor = Config.ESP.Colors.Downed
     elseif teammate then
         mainColor = Config.ESP.Colors.Teammate
-    elseif head and IsPartVisible(head, char) then
+    elseif head and IsCharVisibleCached(head, char) then
         mainColor = Config.ESP.Colors.EnemyVisible
     else
         mainColor = Config.ESP.Colors.Enemy
@@ -908,7 +1010,7 @@ local function UpdateEntityESP(model, info)
             return
         end
         local head = model:FindFirstChild("Head")
-        local visible = head and IsPartVisible(head, model)
+        local visible = head and IsCharVisibleCached(head, model)
         local baseName = (model.Name ~= "" and model.Name ~= "Scientist") and model.Name or "Scientist"
         RenderModelESP(entry, model, {
             mainColor = visible and Config.ESP.Colors.BotVisible or Config.ESP.Colors.Bot,
@@ -957,17 +1059,43 @@ end
 -- ============================================================================
 -- AIMBOT + BALLISTICS (MOBILE + PC)
 -- ============================================================================
-local FOVCircleOutline = NewDraw("Circle", {
-    Visible = false, Filled = false, Thickness = 2.5, NumSides = 64, Color = Config.ESP.Colors.Outline,
-})
+local FOVCircleOutline = Instance.new("Frame")
+FOVCircleOutline.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircleOutline.Position = UDim2.fromScale(0.5, 0.5)
+FOVCircleOutline.BackgroundTransparency = 1
+FOVCircleOutline.Active = false
+FOVCircleOutline.Visible = false
+FOVCircleOutline.ZIndex = 2
+FOVCircleOutline.Parent = ESPContainer
+Instance.new("UICorner", FOVCircleOutline).CornerRadius = UDim.new(1, 0)
+local FOVOutStroke = Instance.new("UIStroke", FOVCircleOutline)
+FOVOutStroke.Thickness = 3.0
+FOVOutStroke.Color = Config.ESP.Colors.Outline
 
-local FOVCircle = NewDraw("Circle", {
-    Visible = false, Filled = false, Thickness = 1.2, NumSides = 64, Color = Config.Aimbot.FOVColor,
-})
+local FOVCircle = Instance.new("Frame")
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.Position = UDim2.fromScale(0.5, 0.5)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.Active = false
+FOVCircle.Visible = false
+FOVCircle.ZIndex = 3
+FOVCircle.Parent = ESPContainer
+Instance.new("UICorner", FOVCircle).CornerRadius = UDim.new(1, 0)
+local FOVStroke = Instance.new("UIStroke", FOVCircle)
+FOVStroke.Thickness = 1.4
+FOVStroke.Color = Config.Aimbot.FOVColor
 
-local SilentSnapline = NewDraw("Line", {
-    Visible = false, Thickness = 1.2, Transparency = 0.7, Color = Config.Aimbot.SnaplineColor,
-})
+local SilentSnapline = Instance.new("Frame")
+SilentSnapline.AnchorPoint = Vector2.new(0.5, 0.5)
+SilentSnapline.BorderSizePixel = 0
+SilentSnapline.BackgroundTransparency = 0.25
+SilentSnapline.Active = false
+SilentSnapline.Visible = false
+SilentSnapline.ZIndex = 2
+SilentSnapline.Parent = ESPContainer
+local SnaplineStroke = Instance.new("UIStroke", SilentSnapline)
+SnaplineStroke.Thickness = 0.8
+SnaplineStroke.Color = Config.ESP.Colors.Outline
 
 -- ============================================================================
 -- BULLET TRACERS (3D BEAM + 2D DRAWING LINE + IMPACT MARKER)
@@ -1119,22 +1247,24 @@ local Tracers = (function()
         end
 
         if Config.Tracers.Style == "2D Line" then
-            local outline = NewDraw("Line", {
-                Visible = false,
-                Thickness = math.max(2.5, Config.Tracers.Width * 18 + 2),
-                Color = Config.ESP.Colors.Outline,
-                Transparency = 0.85,
-            })
-            local line = NewDraw("Line", {
-                Visible = false,
-                Thickness = math.max(1.2, Config.Tracers.Width * 18),
-                Color = color,
-                Transparency = 1,
-            })
+            local line = Instance.new("Frame")
+            line.AnchorPoint = Vector2.new(0.5, 0.5)
+            line.BorderSizePixel = 0
+            line.BackgroundColor3 = color
+            line.Active = false
+            line.Visible = false
+            line.ZIndex = 2
+            line.Parent = ESPContainer
+
+            local outline = Instance.new("UIStroke", line)
+            outline.Thickness = 1.0
+            outline.Color = Config.ESP.Colors.Outline
+
             table.insert(active2D, {
                 p0 = startPos,
                 p1 = endPos,
                 color = color,
+                thickness = math.max(1.5, Config.Tracers.Width * 18),
                 born = now,
                 life = life,
                 line = line,
@@ -1223,28 +1353,18 @@ local Tracers = (function()
         for i = #active2D, 1, -1 do
             local tr = active2D[i]
             local alpha = (now - tr.born) / tr.life
-            if alpha >= 1 then
-                pcall(function() tr.line:Remove() end)
-                pcall(function() tr.outline:Remove() end)
+            if alpha >= 1 or not tr.line or not tr.line.Parent then
+                pcall(function() if tr.line then tr.line:Destroy() end end)
                 pcall(function() if tr.impact then tr.impact:Destroy() end end)
                 table.remove(active2D, i)
             else
                 local s0, s1 = clipAndProject(tr.p0, tr.p1)
-                local fade = math.clamp(1 - alpha, 0, 1)
+                local fade = math.clamp(alpha, 0, 1)
                 if s0 and s1 then
-                    tr.outline.From = s0
-                    tr.outline.To = s1
                     tr.outline.Color = Config.ESP.Colors.Outline
-                    tr.outline.Transparency = fade * 0.8
-                    tr.outline.Visible = true
-
-                    tr.line.From = s0
-                    tr.line.To = s1
-                    tr.line.Color = tr.color
-                    tr.line.Transparency = fade
-                    tr.line.Visible = true
+                    tr.outline.Transparency = fade * 0.85 + 0.15
+                    SetLineFrame(tr.line, s0, s1, tr.color, tr.thickness, fade)
                 else
-                    tr.outline.Visible = false
                     tr.line.Visible = false
                 end
                 if tr.impact and tr.impact.Parent then
@@ -1265,8 +1385,7 @@ local Tracers = (function()
         end
         for i = #active2D, 1, -1 do
             local tr = active2D[i]
-            pcall(function() tr.line:Remove() end)
-            pcall(function() tr.outline:Remove() end)
+            pcall(function() if tr.line then tr.line:Destroy() end end)
             pcall(function() if tr.impact then tr.impact:Destroy() end end)
             active2D[i] = nil
         end
@@ -1914,14 +2033,13 @@ local function StepAimbot(dt)
     local anyAimOn = Config.Aimbot.Enabled or Config.Aimbot.SilentAim
 
     if anyAimOn and Config.Aimbot.ShowFOV and not Config.Aimbot.FullScreenFOV then
-        FOVCircleOutline.Position = screenCenter
-        FOVCircleOutline.Radius = Config.Aimbot.FOV
-        FOVCircleOutline.Color = Config.ESP.Colors.Outline
+        local d = Config.Aimbot.FOV * 2
+        FOVCircleOutline.Size = UDim2.fromOffset(d, d)
+        FOVOutStroke.Color = Config.ESP.Colors.Outline
         FOVCircleOutline.Visible = true
 
-        FOVCircle.Position = screenCenter
-        FOVCircle.Radius = Config.Aimbot.FOV
-        FOVCircle.Color = Config.Aimbot.FOVColor
+        FOVCircle.Size = UDim2.fromOffset(d, d)
+        FOVStroke.Color = Config.Aimbot.FOVColor
         FOVCircle.Visible = true
     else
         FOVCircleOutline.Visible = false
@@ -1941,10 +2059,8 @@ local function StepAimbot(dt)
         if Config.Aimbot.SilentSnapline then
             local sp, z = ProjectPoint(part.Position)
             if z > 0.2 then
-                SilentSnapline.From = screenCenter
-                SilentSnapline.To = sp
-                SilentSnapline.Color = Config.Aimbot.SnaplineColor
-                SilentSnapline.Visible = true
+                SnaplineStroke.Color = Config.ESP.Colors.Outline
+                SetLineFrame(SilentSnapline, screenCenter, sp, Config.Aimbot.SnaplineColor, 1.3, 0.25)
             else
                 SilentSnapline.Visible = false
             end
@@ -3148,30 +3264,47 @@ local function RegisterThemeSync(fn)
     table.insert(ThemeSyncCallbacks, fn)
 end
 
-local GuiRoot = Instance.new("ScreenGui")
-GuiRoot.Name = "OcelHub"
-GuiRoot.ResetOnSpawn = false
-GuiRoot.IgnoreGuiInset = true
-GuiRoot.DisplayOrder = 999
-pcall(function()
-    GuiRoot.ScreenInsets = Enum.ScreenInsets.None
-    GuiRoot.ClipToDeviceSafeArea = false
-end)
 UI.GuiRoot = GuiRoot
 
-local function MountGui()
-    local ok = pcall(function()
-        if type(gethui) == "function" then
-            GuiRoot.Parent = gethui()
-        else
-            GuiRoot.Parent = CoreGui
-        end
-    end)
-    if not ok or not GuiRoot.Parent then
-        GuiRoot.Parent = LocalPlayer:WaitForChild("PlayerGui")
+local function BindTap(btn, fn)
+    local downInput, startPos, moved = nil, nil, false
+    local lastFire, lastDragAt = 0, 0
+    local function fire()
+        local now = os.clock()
+        if (now - lastFire) < 0.08 or (now - lastDragAt) < 0.16 then return end
+        lastFire = now
+        fn()
     end
+    AddConn(btn.InputBegan:Connect(function(input)
+        if IsPointerDownInput(input) then
+            downInput = input
+            startPos = input.Position
+            moved = false
+        end
+    end))
+    AddConn(UserInputService.InputChanged:Connect(function(input)
+        if not downInput or not startPos then return end
+        local sameTouch = (downInput.UserInputType == Enum.UserInputType.Touch and input == downInput)
+        local mouseMove = (downInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+        if (sameTouch or mouseMove) and (input.Position - startPos).Magnitude > 14 then
+            moved = true
+            lastDragAt = os.clock()
+        end
+    end))
+    local function finish(input)
+        if downInput and (input == downInput or (downInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then
+            local wasMoved = moved
+            downInput = nil
+            if not wasMoved then
+                fire()
+            end
+        end
+    end
+    AddConn(btn.InputEnded:Connect(finish))
+    AddConn(UserInputService.InputEnded:Connect(finish))
+    AddConn(btn.MouseButton1Click:Connect(fire))
 end
-MountGui()
+UI.BindTap = BindTap
 
 local function GetSafeBounds()
     local vp = (Camera and Camera.ViewportSize) or Vector2.new(1280, 720)
@@ -3243,14 +3376,16 @@ local function MakeDraggable(handle, target, onTap, canDragFn)
             end
         end
     end))
-    AddConn(UserInputService.InputEnded:Connect(function(input)
-        if activeInput and input == activeInput then
+    local function finishDrag(input)
+        if activeInput and (input == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then
             activeInput = nil
             if not moved and onTap then
                 onTap()
             end
         end
-    end))
+    end
+    AddConn(handle.InputEnded:Connect(finishDrag))
+    AddConn(UserInputService.InputEnded:Connect(finishDrag))
 end
 
 -- Floating OCEL pill (always accessible on mobile!)
@@ -3264,6 +3399,7 @@ TogglePill.TextColor3 = Theme.Accent
 TogglePill.Text = "OCEL"
 TogglePill.AutoButtonColor = false
 TogglePill.Active = true
+TogglePill.ZIndex = 5
 TogglePill.Parent = GuiRoot
 Instance.new("UICorner", TogglePill).CornerRadius = UDim.new(1, 0)
 local PillStroke = Instance.new("UIStroke", TogglePill)
@@ -3283,6 +3419,7 @@ CounterPill.TextColor3 = Theme.Text
 CounterPill.Text = "PLAYERS: 0 · NEAR: 0 · BOTS: 0"
 CounterPill.Visible = Config.ESP.PlayerCounter
 CounterPill.Active = true
+CounterPill.ZIndex = 5
 CounterPill.Parent = GuiRoot
 Instance.new("UICorner", CounterPill).CornerRadius = UDim.new(1, 0)
 local CounterStroke = Instance.new("UIStroke", CounterPill)
@@ -3304,6 +3441,7 @@ AimFloatBtn.TextColor3 = Theme.Accent
 AimFloatBtn.Text = "AIM"
 AimFloatBtn.AutoButtonColor = false
 AimFloatBtn.Active = true
+AimFloatBtn.ZIndex = 5
 AimFloatBtn.Visible = Config.Aimbot.Enabled and Config.Aimbot.TriggerMode == "Button"
 AimFloatBtn.Parent = GuiRoot
 Instance.new("UICorner", AimFloatBtn).CornerRadius = UDim.new(1, 0)
@@ -3341,15 +3479,17 @@ do
             end
         end
     end))
-    AddConn(UserInputService.InputEnded:Connect(function(input)
-        if activeInput and input == activeInput then
+    local function finishAim(input)
+        if activeInput and (input == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then
             activeInput = nil
             AimButtonHeld = false
             if not moved and Config.Aimbot.ButtonMode == "Toggle" then
                 AimButtonToggled = not AimButtonToggled
             end
         end
-    end))
+    end
+    AddConn(AimFloatBtn.InputEnded:Connect(finishAim))
+    AddConn(UserInputService.InputEnded:Connect(finishAim))
 end
 
 -- Main Ocel-hub Panel
@@ -3359,6 +3499,7 @@ Panel.BackgroundColor3 = Theme.Bg
 Panel.BorderSizePixel = 0
 Panel.Active = true
 Panel.ClipsDescendants = true
+Panel.ZIndex = 10
 Panel.Visible = Config.UI.Open
 Panel.Parent = GuiRoot
 Instance.new("UICorner", Panel).CornerRadius = UDim.new(0, 10)
@@ -3468,10 +3609,10 @@ CloseBtn.TextColor3 = Theme.Text
 CloseBtn.Text = "—"
 CloseBtn.Parent = Header
 Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 6)
-AddConn(CloseBtn.Activated:Connect(function()
+BindTap(CloseBtn, function()
     Config.UI.Open = false
     Panel.Visible = false
-end))
+end)
 
 local UnloadBtn = Instance.new("TextButton")
 UnloadBtn.Size = UDim2.fromOffset(54, 26)
@@ -3502,7 +3643,7 @@ TabBar.Size = UDim2.new(1, -16, 0, 30)
 TabBar.Position = UDim2.fromOffset(8, 45)
 TabBar.BackgroundColor3 = Theme.Surface
 TabBar.BorderSizePixel = 0
-TabBar.Active = true
+TabBar.Active = false
 TabBar.Parent = Panel
 Instance.new("UICorner", TabBar).CornerRadius = UDim.new(0, 7)
 
@@ -3518,7 +3659,7 @@ local function MakeTabPage(visible)
     page.AutomaticCanvasSize = Enum.AutomaticSize.Y
     page.ElasticBehavior = Enum.ElasticBehavior.Never
     page.ScrollingDirection = Enum.ScrollingDirection.Y
-    page.Active = true
+    page.Active = false
     page.Visible = visible
     page.Parent = Panel
 
@@ -3548,7 +3689,7 @@ local function MakeTabButton(text, idx, total, onClick)
     btn.Text = text
     btn.Parent = TabBar
     Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
-    AddConn(btn.Activated:Connect(onClick))
+    BindTap(btn, onClick)
     return btn
 end
 
@@ -3658,7 +3799,7 @@ local function AddActionBtn(parent, label, onClick)
         btn.TextColor3 = Theme.Accent
         stroke.Color = Theme.Border
     end)
-    AddConn(btn.Activated:Connect(onClick))
+    BindTap(btn, onClick)
     return btn
 end
 
@@ -3708,10 +3849,10 @@ local function AddToggle(parent, label, getVal, setVal)
     sync()
     RegisterThemeSync(sync)
 
-    AddConn(row.Activated:Connect(function()
+    BindTap(row, function()
         setVal(not getVal())
         sync()
-    end))
+    end)
 end
 
 local function AddCycle(parent, label, options, getVal, setVal)
@@ -3756,7 +3897,7 @@ local function AddCycle(parent, label, options, getVal, setVal)
     end
     RegisterThemeSync(syncTheme)
 
-    AddConn(row.Activated:Connect(function()
+    BindTap(row, function()
         local cur = getVal()
         local idx = 1
         for i, v in ipairs(options) do
@@ -3765,7 +3906,7 @@ local function AddCycle(parent, label, options, getVal, setVal)
         local nextVal = options[(idx % #options) + 1]
         setVal(nextVal)
         badge.Text = tostring(nextVal)
-    end))
+    end)
 end
 
 local function AddSlider(parent, label, minV, maxV, step, getVal, setVal)
@@ -3879,14 +4020,16 @@ local function AddSlider(parent, label, minV, maxV, step, getVal, setVal)
             applyX(input.Position.X)
         end
     end))
-    AddConn(UserInputService.InputEnded:Connect(function(input)
-        if activeInput and input == activeInput then
+    local function finishSlider(input)
+        if activeInput and (input == activeInput or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then
             activeInput = nil
             if parent:IsA("ScrollingFrame") then
                 parent.ScrollingEnabled = true
             end
         end
-    end))
+    end
+    AddConn(hitArea.InputEnded:Connect(finishSlider))
+    AddConn(UserInputService.InputEnded:Connect(finishSlider))
 end
 
 -- ============================================================================
@@ -3967,9 +4110,9 @@ PickerDoneBtn.AutoButtonColor = false
 PickerDoneBtn.ZIndex = 22
 PickerDoneBtn.Parent = PickerHeader
 Instance.new("UICorner", PickerDoneBtn).CornerRadius = UDim.new(0, 5)
-AddConn(PickerDoneBtn.Activated:Connect(function()
+BindTap(PickerDoneBtn, function()
     PickerOverlay.Visible = false
-end))
+end)
 
 -- 2D Saturation/Value Square
 local SVPad = Instance.new("TextButton")
@@ -4152,9 +4295,9 @@ do
         local st = Instance.new("UIStroke", sw)
         st.Color = Theme.Border
         st.Thickness = 1
-        AddConn(sw.Activated:Connect(function()
+        BindTap(sw, function()
             SetPickerColor(pc)
-        end))
+        end)
     end
 end
 
@@ -4195,8 +4338,8 @@ do
         end
     end))
     AddConn(UserInputService.InputEnded:Connect(function(input)
-        if svInput and input == svInput then svInput = nil end
-        if hueInput and input == hueInput then hueInput = nil end
+        if svInput and (input == svInput or (svInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then svInput = nil end
+        if hueInput and (input == hueInput or (hueInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1)) then hueInput = nil end
     end))
     AddConn(HexBox.FocusLost:Connect(function()
         local parsed = HexToColor(HexBox.Text)
@@ -4263,13 +4406,13 @@ local function AddColorRow(parent, label, getColor, setColor, afterChange)
         swStroke.Color = Theme.Border
     end)
 
-    AddConn(row.Activated:Connect(function()
+    BindTap(row, function()
         OpenColorPicker(label, getColor, function(c)
             setColor(c)
             swatch.BackgroundColor3 = c
             if afterChange then afterChange(c) end
         end)
-    end))
+    end)
 end
 
 -- Populate ESP tab
@@ -4499,6 +4642,7 @@ local function RemoveEntityESP(model)
         EntityPool[model] = nil
     end
     VelocityCache[model] = nil
+    VisibilityCache[model] = nil
     if LockedTarget == model then
         LockedTarget = nil
     end
@@ -4644,6 +4788,9 @@ RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value - 1, funct
     Camera = Workspace.CurrentCamera
     if not Camera then return end
 
+    -- Run Aimbot first so ESP projects using the final Camera.CFrame of this frame
+    StepAimbot(dt)
+
     for player, entry in pairs(ESPPool) do
         if player.Parent == Players then
             UpdatePlayerESP(player, entry)
@@ -4660,7 +4807,6 @@ RunService:BindToRenderStep(STEP_NAME, Enum.RenderPriority.Last.Value - 1, funct
         end
     end
 
-    StepAimbot(dt)
     Tracers.Step()
     StepTriggerBot()
     StepFullbright()
@@ -4745,14 +4891,12 @@ local function Unload()
     end
     table.clear(EntityPool)
     table.clear(VelocityCache)
+    table.clear(VisibilityCache)
 
     Tracers.Clear()
     pcall(function() if Tracers.Folder then Tracers.Folder:Destroy() end end)
 
-    pcall(function() FOVCircleOutline:Remove() end)
-    pcall(function() FOVCircle:Remove() end)
-    pcall(function() SilentSnapline:Remove() end)
-    pcall(function() UI.GuiRoot:Destroy() end)
+    pcall(function() GuiRoot:Destroy() end)
 
     if getgenv and getgenv()._OcelHubUnload == Unload then
         getgenv()._OcelHubUnload = nil
@@ -4762,4 +4906,4 @@ end
 if getgenv then
     getgenv()._OcelHubUnload = Unload
 end
-AddConn(UI.UnloadBtn.Activated:Connect(Unload))
+UI.BindTap(UI.UnloadBtn, Unload)
